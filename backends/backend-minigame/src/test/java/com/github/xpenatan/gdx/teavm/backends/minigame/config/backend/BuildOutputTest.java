@@ -263,6 +263,28 @@ public class BuildOutputTest {
     }
 
     @Test
+    public void bundleAppInMainPackageKeepsEngineSubpackageAndValidatesParallelPreload() {
+        MiniGameBackend backend = new MiniGameBackend()
+            .setBundleAppInMainPackage(true)
+            .setDeferredAssetPackages(Map.of("regal", List.of("theme/regal/")))
+            .setParallelPreloadSubpackages(List.of("engine", "assets"));
+        JsonValue config = new JsonReader().parse(backend.renderGameJson());
+        JsonValue packages = config.get("subpackages");
+        assertEquals(3, packages.size);
+        assertEquals("engine", packages.get(0).getString("name"));
+        assertEquals("subpackages/engine/", packages.get(0).getString("root"));
+        assertEquals("assets", packages.get(1).getString("name"));
+        assertEquals("assets/", packages.get(1).getString("root"));
+        assertEquals("regal", packages.get(2).getString("name"));
+        assertEquals(2, config.get("parallelPreloadSubpackages").size);
+        assertEquals("engine", config.get("parallelPreloadSubpackages").get(0).getString("name"));
+        assertEquals("assets", config.get("parallelPreloadSubpackages").get(1).getString("name"));
+
+        assertUnknownParallelPreload(new MiniGameBackend().setBundleAppInMainPackage(true)
+            .setParallelPreloadSubpackages(List.of("game")), "game");
+    }
+
+    @Test
     public void rewriteFreetypeWasmPathUpdatesLoaderAndFailsOnDrift() throws IOException {
         File loader = temp.newFile("freetype-loader.js");
         Files.writeString(loader.toPath(), "WXWebAssembly.instantiate('subpackages/engine/freetype.wasm', imports);", StandardCharsets.UTF_8);
@@ -281,6 +303,9 @@ public class BuildOutputTest {
         File optionalDir = new File(dir, "optional/backs");
         optionalDir.mkdirs();
         Files.write(new File(optionalDir, "b.bin").toPath(), new byte[5 * 1024 * 1024]);
+        File engineSubpkgDir = new File(dir, "subpackages/engine");
+        engineSubpkgDir.mkdirs();
+        Files.write(new File(engineSubpkgDir, "gdx.wasm").toPath(), new byte[5 * 1024 * 1024]);
         assertEquals(1024L, MiniGameBackend.verifyMainPackageSize(dir));
 
         Files.write(new File(dir, "huge.js").toPath(), new byte[4 * 1024 * 1024]);

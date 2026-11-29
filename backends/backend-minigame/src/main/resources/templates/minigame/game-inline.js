@@ -86,6 +86,14 @@ function reportProgress(name, percent) {
     }
 }
 
+function scheduleNextFrame(cb) {
+    if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(cb);
+    } else {
+        setTimeout(cb, 0);
+    }
+}
+
 // gdx.wasm.js assigns window.Gdx from an un-awaited promise, so a failed WASM instantiation
 // surfaces only as an unhandled rejection (not dispatched on Android; the watchdog covers that).
 function onStartupRejection(res) {
@@ -149,6 +157,14 @@ async function startGame() {
             });
         });
 
+        // Expose a deferred gate resolved only AFTER assets mount AND firstScreen.end() runs.
+        // MiniGameApplication can then run non-asset setup (context, GL, input, audio) while assets
+        // mounts in parallel, and finish InternalStorage + create() once this gate resolves.
+        var resolveAppReady;
+        globalThis.__miniGameAssetsReady = new Promise(function(resolve) {
+            resolveAppReady = resolve;
+        });
+
         // Phase 1: Start assets subpackage download/mount first so I/O overlaps WASM and app init.
         var assetsPromise = loadSubpackage('assets');
 
@@ -179,6 +195,14 @@ async function startGame() {
             } catch (e) {}
         }
 
+        // Yield top-level game.js before requiring main-package engine/app bundles so WeChat
+        // finishes entry script evaluation immediately while assets mounts. Running require() in
+        // RAF #1's microtask preserves Android WeChat's V8 main-package bytecode cache.
+        await new Promise(function(resolve) {
+            scheduleNextFrame(function() { resolve(); });
+        });
+        if (fatalShown) return;
+
         // Phase 2: Start both WASM modules in parallel from the main package.
         try {
             var freetype = require('./engine/freetype-loader.js');
@@ -193,12 +217,32 @@ async function startGame() {
             failStartup('engine script', e);
             return;
         }
-        reportProgress('engine', 100);
 
         // Phase 3: Load main-package game script (eligible for WeChat's V8 main-package code cache).
         var mainModule = require('./${targetFileName}.js');
         globalThis.__gameApp = mainModule;
-        reportProgress('game', 100);
+        kickWatchdog();
+
+        // Present the branded splash on the next RAF and yield via macrotask so MagicBrush swaps
+        // the splash frame to screen and completes WeChat's firstRender BEFORE main()/create()/
+        // asset decoding block the JS/GL thread.
+        var splashPresented = new Promise(function(resolve) {
+            var finish = function() { setTimeout(resolve, 0); };
+            scheduleNextFrame(function() {
+                try {
+                    if (firstScreen && typeof firstScreen.setProgress === 'function') {
+                        firstScreen.setProgress('engine', 100);
+                        firstScreen.setProgress('game', 100);
+                    } else if (firstScreen && typeof firstScreen.redraw === 'function') {
+                        firstScreen.redraw();
+                    }
+                } catch (e) {
+                    console.warn('[game.js] Splash frame draw failed:', e && e.message);
+                } finally {
+                    finish();
+                }
+            });
+        });
 
         var gdxPromise = gdxReadyPromise.then(function() {
             kickWatchdog();
@@ -221,18 +265,12 @@ async function startGame() {
                 } catch(e) {}
             } catch(e) {}
         });
+        assetsReadyPromise.catch(function() {});
 
-        // Expose a deferred gate resolved only AFTER assets mount AND firstScreen.end() runs.
-        // MiniGameApplication can then run non-asset setup (context, GL, input, audio) while assets
-        // mounts in parallel, and finish InternalStorage + create() once this gate resolves.
-        var resolveAppReady;
-        globalThis.__miniGameAssetsReady = new Promise(function(resolve) {
-            resolveAppReady = resolve;
-        });
-
-        // Wait for Gdx + FreeType WASM first (fast from main package), then launch main() in
-        // parallel with the assets subpackage mount/download.
-        await gdxPromise;
+        // Wait for the splash swap AND Gdx + FreeType WASM before launching main() in parallel with
+        // the assets subpackage mount/download.
+        await Promise.all([splashPresented, gdxPromise]);
+        if (fatalShown) return;
         if (globalThis.__freetypeReady) await globalThis.__freetypeReady;
 
         if (!mainModule || !mainModule.main) {
