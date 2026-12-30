@@ -329,6 +329,92 @@ test('density and safe insets are cached and refreshed on window resize', () => 
     assert.equal(probe.command('densityTimes100'), 300);
 });
 
+test('Android split exit retains bottom clearance instead of the old window edge', () => {
+    // Mi 10 Ultra, WeChat 3.18.3. The game starts in split view. Even a second read after
+    // restoring fullscreen still reports the safe rectangle from the 604-high window.
+    const p = startProbe('android', noopProxy(), {window: {
+        pixelRatio: 2.75, screenWidth: 393, windowWidth: 393, screenHeight: 604, windowHeight: 604,
+        safeArea: {top: 33, bottom: 604, left: 0, right: 393},
+    }});
+    p.command('continuous', 0);
+    p.runFrames();
+    const resize = h => {
+        Object.assign(p.windowInfo, {windowHeight: h, screenHeight: h});
+        p.fire('windowResize', {windowWidth: 393, windowHeight: h});
+        p.runFrames();
+    };
+    resize(851);
+    assert.deepEqual(p.values('resizeHeight'), [1661, 2340]);
+    assert.deepEqual(p.values('resizeBottom'), [0, 0], 'no phantom 679px bar on the very first full frame');
+    resize(851);
+    assert.equal(p.command('safeInset', 2), 0, 'a repeated stale sample cannot reintroduce the gap');
+    assert.equal(p.command('safeInset', 0), 90);
+    p.touch('touchstart', 1, 195, 810);
+    assert.equal(p.values('pointerY').at(-1), Math.round(810 * 2340 / 851));
+
+    // A real navigation inset can arrive after the canvas already reached its final size.
+    p.windowInfo.safeArea.bottom = 819;
+    resize(851);
+    resize(851);
+    assert.deepEqual(p.values('resizeBottom'), [0, 0, 88], 'notify the layout once for corrected insets');
+    resize(604);
+    resize(604);
+    // Both edges can arrive one window late: fullscreen -> split still carries 819,
+    // then split -> fullscreen carries 604. Neither should replace the 32dp clearance.
+    p.windowInfo.safeArea.bottom = 604;
+    resize(851);
+    resize(851);
+    assert.deepEqual(p.values('resizeBottom'), [0, 0, 88, 88, 88], 'keep real clearance through stale shrink/grow');
+    assert.equal(p.command('safeInset', 2), 88);
+    p.windowInfo.safeArea.bottom = 851;
+    resize(851);
+    assert.deepEqual(p.values('resizeBottom'), [0, 0, 88, 88, 88, 0], 'honor a fresh fullscreen edge');
+});
+
+test('Android split, fullscreen, floating and fullscreen do not accumulate intermediate edges', () => {
+    const p = startProbe('android', noopProxy(), {window: {
+        pixelRatio: 2.75, screenWidth: 393, windowWidth: 393, screenHeight: 604, windowHeight: 604,
+        safeArea: {top: 33, bottom: 604, left: 0, right: 393},
+    }});
+    p.runFrames();
+    // Captured sequence: after split exit the floating window's bottom briefly advances to
+    // 628, even though the screen has already expanded to 835 and then 851.
+    for (const [h, bottom] of [[851, 604], [605, 604], [835, 628], [851, 628], [851, 628]]) {
+        Object.assign(p.windowInfo, {screenHeight: h, windowHeight: h});
+        p.windowInfo.safeArea.bottom = bottom;
+        p.fire('windowResize', {windowWidth: 393, windowHeight: h});
+        p.runFrames();
+        assert.ok(p.command('safeInset', 2) <= 2, `unexpected system bar for ${h}/${bottom}`);
+    }
+    assert.deepEqual(p.values('resizeHeight'), [1661, 2340, 1663, 2296, 2340]);
+});
+
+test('a fresh Android safe area wins, and a missing area breaks continuity', () => {
+    const p = startProbe('android', noopProxy(), {window: {safeArea: {top: 8, bottom: 190, left: 0, right: 100}}});
+    p.runFrames();
+    const resize = (h, safeArea) => {
+        Object.assign(p.windowInfo, {screenHeight: h, windowHeight: h, safeArea});
+        p.fire('windowResize', {});
+        p.runFrames();
+    };
+    resize(230, {top: 8, bottom: 190, left: 0, right: 100}); // plausible bar despite same edge
+    resize(800, {top: 8, bottom: 680, left: 0, right: 100}); // large, but consistent with new size
+    resize(200, null);
+    resize(400, {top: 8, bottom: 200, left: 0, right: 100});
+    assert.deepEqual(p.values('resizeBottom'), [10, 40, 120, 0, 200]);
+});
+
+test('a matching bottom alone does not override a new coordinate system or another platform', () => {
+    for (const [platform, width, ratio] of [['android', 300, 1], ['android', 100, 2], ['ios', 100, 1], ['mac', 100, 1]]) {
+        const p = startProbe(platform, noopProxy(), {window: {safeArea: {top: 8, bottom: 190, left: 0, right: 100}}});
+        p.runFrames();
+        Object.assign(p.windowInfo, {windowWidth: width, windowHeight: 400, screenHeight: 400, pixelRatio: ratio});
+        p.fire('windowResize', {});
+        p.runFrames();
+        assert.deepEqual(p.values('resizeBottom'), [10, 210 * ratio], `${platform} ${width} @ ${ratio}`);
+    }
+});
+
 test('platform flags follow WeChat\'s lowercase platform names', () => {
     const flags = probe => ({android: probe.command('uiutils', 0), ios: probe.command('uiutils', 1),
         osX: probe.command('uiutils', 2)});

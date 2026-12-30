@@ -65,6 +65,7 @@ public final class RuntimeRobustnessProbe {
             public void resize(int width, int height) {
                 record("resizeWidth", width);
                 record("resizeHeight", height);
+                record("resizeBottom", Gdx.graphics.getSafeInsetBottom());
             }
 
             @Override
