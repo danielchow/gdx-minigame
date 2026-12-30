@@ -72,6 +72,8 @@ public class MiniGameGraphics implements Graphics {
     private int safeInsetLeft;
     private int safeInsetBottom;
     private int safeInsetRight;
+    private double bottomReferenceHeight;
+    boolean insetsChanged;
     // Logical size of the window the canvas fills; touches arrive in these units.
     private double windowWidth;
     private double windowHeight;
@@ -136,6 +138,7 @@ public class MiniGameGraphics implements Graphics {
     }
 
     public void resize(ApplicationListener appListener, int width, int height) {
+        insetsChanged = false;
         Gdx.gl.glViewport(0, 0, width, height);
         appListener.resize(width, height);
     }
@@ -472,22 +475,24 @@ public class MiniGameGraphics implements Graphics {
         int nextSafeInsetBottom;
         int nextSafeInsetRight;
         if (safeArea == null) {
+            bottomReferenceHeight = 0;
             nextSafeInsetTop = nextSafeInsetLeft = nextSafeInsetBottom = nextSafeInsetRight = 0;
         } else {
             nextSafeInsetTop = (int) (safeArea.getTop() * nextPixelRatio);
             nextSafeInsetLeft = (int) (safeArea.getLeft() * nextPixelRatio);
-            nextSafeInsetBottom = (int) ((nextScreenHeight - safeArea.getBottom()) * nextPixelRatio);
+            nextSafeInsetBottom = bottomInset(nextWindowWidth, nextScreenHeight, nextPixelRatio, safeArea.getBottom());
             nextSafeInsetRight = (int) ((info.getScreenWidth() - safeArea.getRight()) * nextPixelRatio);
         }
+        boolean newInsets = safeInsetTop != nextSafeInsetTop || safeInsetLeft != nextSafeInsetLeft
+            || safeInsetBottom != nextSafeInsetBottom || safeInsetRight != nextSafeInsetRight;
+        // A corrected safe area can arrive without another change in canvas dimensions.
+        insetsChanged |= newInsets;
         boolean changed = prevCanvasWidth != width
             || prevCanvasHeight != height
             || pixelRatio != nextPixelRatio
             || windowWidth != nextWindowWidth
             || windowHeight != nextWindowHeight
-            || safeInsetTop != nextSafeInsetTop
-            || safeInsetLeft != nextSafeInsetLeft
-            || safeInsetBottom != nextSafeInsetBottom
-            || safeInsetRight != nextSafeInsetRight;
+            || newInsets;
         pixelRatio = nextPixelRatio;
         windowWidth = nextWindowWidth;
         windowHeight = nextWindowHeight;
@@ -497,6 +502,35 @@ public class MiniGameGraphics implements Graphics {
         safeInsetBottom = nextSafeInsetBottom;
         safeInsetRight = nextSafeInsetRight;
         return changed ? METRICS_CHANGED : METRICS_UNCHANGED;
+    }
+
+    // Android WeChat can keep a split/floating window's bottom even after screenHeight updates
+    // (604 -> 851 with bottom 604, or 605 -> 835 -> 851 with bottom 628). Repeated reads can
+    // be just as stale. Keep the last valid clearance, not the old edge's absolute position.
+    private int bottomInset(double width, double height, double ratio, double bottom) {
+        double gap = height - bottom;
+        if (bottomReferenceHeight > 0 && width == windowWidth && ratio == pixelRatio
+                && "android".equals(MiniGameNavigator.getPlatform())) {
+            if (gap < 0) {
+                // Shrinking with a late fullscreen edge. The smaller screen is still the
+                // reference if its edge arrives just as we expand again.
+                bottomReferenceHeight = height;
+                return safeInsetBottom;
+            }
+            // Allow two 48dp system rows before testing which screen the edge fits better.
+            // A divider drag can report each edge one window late (284 -> 604 -> 851).
+            // Keep the closer prior height so repeated events at the final size stay safe.
+            if (gap > 96) {
+                double reference = Math.abs(bottom - screenHeight) < Math.abs(bottom - bottomReferenceHeight)
+                    ? screenHeight : bottomReferenceHeight;
+                if (Math.abs(bottom - reference) < gap) {
+                    bottomReferenceHeight = reference;
+                    return safeInsetBottom;
+                }
+            }
+        }
+        bottomReferenceHeight = height;
+        return (int) (Math.max(0, gap) * ratio);
     }
 
     // === Display (WeChat is always fullscreen) ===

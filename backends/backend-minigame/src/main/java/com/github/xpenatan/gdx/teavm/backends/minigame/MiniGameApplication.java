@@ -296,7 +296,7 @@ public class MiniGameApplication implements Application {
                 resizeBypass = true;
             }
 
-            if ((width != lastWidth || height != lastHeight) || resizeBypass) {
+            if (width != lastWidth || height != lastHeight || graphics.insetsChanged || resizeBypass) {
                 lastWidth = width;
                 lastHeight = height;
                 graphics.resize(appListener, width, height);
