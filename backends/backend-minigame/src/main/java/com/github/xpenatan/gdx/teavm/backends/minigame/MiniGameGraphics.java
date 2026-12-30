@@ -518,9 +518,15 @@ public class MiniGameGraphics implements Graphics {
                 return safeInsetBottom;
             }
             // Allow two 48dp system rows before testing which screen the edge fits better.
-            // Don't advance the reference on a stale expansion or on repeated stale samples.
-            if (gap > 96 && Math.abs(bottom - bottomReferenceHeight) < gap) {
-                return safeInsetBottom;
+            // A divider drag can report each edge one window late (284 -> 604 -> 851).
+            // Keep the closer prior height so repeated events at the final size stay safe.
+            if (gap > 96) {
+                double reference = Math.abs(bottom - screenHeight) < Math.abs(bottom - bottomReferenceHeight)
+                    ? screenHeight : bottomReferenceHeight;
+                if (Math.abs(bottom - reference) < gap) {
+                    bottomReferenceHeight = reference;
+                    return safeInsetBottom;
+                }
             }
         }
         bottomReferenceHeight = height;

@@ -389,6 +389,43 @@ test('Android split, fullscreen, floating and fullscreen do not accumulate inter
     assert.deepEqual(p.values('resizeHeight'), [1661, 2340, 1663, 2296, 2340]);
 });
 
+for (const [width, ratio, start, steps] of [
+    // Short split -> fullscreen -> floating -> fullscreen, with the floating edge arriving late.
+    [393, 2.75, 400, [[851, 400], [605, 400], [835, 628], [851, 628]]],
+    [360, 3, 400, [[800, 400], [605, 400], [784, 628], [800, 628]]],
+    // A divider drag via an intermediate size. Each bottom belongs to the previous window.
+    [393, 2.75, 284, [[604, 284], [851, 604]]],
+]) {
+    test(`Android keeps stale intermediate edges out of layout (${width}x${start} @${ratio})`, () => {
+        const p = startProbe('android', noopProxy(), {window: {
+            pixelRatio: ratio, screenWidth: width, windowWidth: width, screenHeight: start, windowHeight: start,
+            safeArea: {top: 33, bottom: start, left: 0, right: width},
+        }});
+        p.command('continuous', 0);
+        p.runFrames();
+        const resize = (height, bottom) => {
+            Object.assign(p.windowInfo, {screenHeight: height, windowHeight: height});
+            p.windowInfo.safeArea.bottom = bottom;
+            p.fire('windowResize', {windowWidth: width, windowHeight: height});
+        };
+        for (const [height, bottom] of steps) {
+            resize(height, bottom);
+            p.runFrames();
+            assert.equal(p.values('resizeHeight').at(-1), Math.trunc(height * ratio));
+            assert.equal(p.values('resizeBottom').at(-1), 0, `stale ${bottom} at height ${height}`);
+        }
+        const [full, stale] = steps.at(-1);
+        resize(full, stale);
+        p.runFrames();
+        assert.equal(p.command('safeInset', 2), 0, 'duplicate sample must not revive the old edge');
+        resize(full, full - 32);
+        resize(full, full - 32);
+        p.runFrames();
+        assert.deepEqual(p.values('resizeBottom'), [...Array(steps.length + 1).fill(0), 32 * ratio],
+            'two fresh samples before the next frame produce a single layout with real clearance');
+    });
+}
+
 test('a fresh Android safe area wins, and a missing area breaks continuity', () => {
     const p = startProbe('android', noopProxy(), {window: {safeArea: {top: 8, bottom: 190, left: 0, right: 100}}});
     p.runFrames();
