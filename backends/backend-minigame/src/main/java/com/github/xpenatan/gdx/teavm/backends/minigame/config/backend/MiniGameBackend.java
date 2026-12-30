@@ -52,7 +52,13 @@ public class MiniGameBackend extends TeaBackend {
     public String targetFileName = "app";
     public String mainClassArgs = "";
     public AssetFilter scriptFilter;
-    private boolean bundleCodeInMainPackage = false;
+    private enum MainPackageCodeMode {
+        SUBPACKAGES,
+        APP_ONLY,
+        APP_AND_ENGINE
+    }
+
+    private MainPackageCodeMode mainPackageCodeMode = MainPackageCodeMode.SUBPACKAGES;
     private Map<String, java.util.List<String>> deferredAssetPackages = Map.of();
     private List<String> parallelPreloadSubpackages = List.of();
 
@@ -63,12 +69,31 @@ public class MiniGameBackend extends TeaBackend {
      * the main package fits within WeChat's 4 MiB limit (enforced at build time).
      */
     public MiniGameBackend setBundleCodeInMainPackage(boolean enabled) {
-        this.bundleCodeInMainPackage = enabled;
+        this.mainPackageCodeMode = enabled ? MainPackageCodeMode.APP_AND_ENGINE : MainPackageCodeMode.SUBPACKAGES;
         return this;
     }
 
+    /**
+     * Bundle only the compiled game script ({@code app.js}) into the main package while keeping
+     * {@code engine/} WASM in {@code subpackages/engine/}. Preserves Android WeChat's V8
+     * main-package bytecode cache for {@code app.js} while reducing uncached main-package transfer
+     * by ~760 KiB and allowing {@code engine} to join {@code parallelPreloadSubpackages}.
+     */
+    public MiniGameBackend setBundleAppInMainPackage(boolean enabled) {
+        this.mainPackageCodeMode = enabled ? MainPackageCodeMode.APP_ONLY : MainPackageCodeMode.SUBPACKAGES;
+        return this;
+    }
+
+    private boolean isAppInMainPackage() {
+        return mainPackageCodeMode != MainPackageCodeMode.SUBPACKAGES;
+    }
+
+    private boolean isEngineInMainPackage() {
+        return mainPackageCodeMode == MainPackageCodeMode.APP_AND_ENGINE;
+    }
+
     private String engineFolderPath() {
-        return bundleCodeInMainPackage ? "engine" : "subpackages/engine";
+        return isEngineInMainPackage() ? "engine" : "subpackages/engine";
     }
 
     /** Optional asset-only groups. Selectors are logical files, directory prefixes ending in '/', or stem prefixes ending in '.'. */
@@ -165,7 +190,7 @@ public class MiniGameBackend extends TeaBackend {
         FileHandle appJs = releasePath.child(targetFileName + ".js");
         if (appJs.exists()) {
             FileHandle targetAppJs;
-            if (bundleCodeInMainPackage) {
+            if (isAppInMainPackage()) {
                 targetAppJs = appJs;
             } else {
                 // Move TeaVM output (app.js) to game subpackage — can't do this in copyAssets()
@@ -190,7 +215,7 @@ public class MiniGameBackend extends TeaBackend {
             targetAppJs.writeString(appContent, false);
             System.out.println("[MiniGameBackend] Inserted Module declaration into " + targetFileName + ".js");
         }
-        if (bundleCodeInMainPackage) {
+        if (isAppInMainPackage()) {
             verifyMainPackageSize(releasePath.file());
         }
     }
@@ -278,9 +303,23 @@ public class MiniGameBackend extends TeaBackend {
 
     /** Shared by the build and its configuration-output tests. */
     String renderGameJson() {
-        Set<String> builtInSubpackages = bundleCodeInMainPackage
-            ? Set.of("assets")
-            : Set.of("engine", "game", "assets");
+        Set<String> builtInSubpackages;
+        String codeSubpackages;
+        switch (mainPackageCodeMode) {
+            case APP_AND_ENGINE:
+                builtInSubpackages = Set.of("assets");
+                codeSubpackages = "";
+                break;
+            case APP_ONLY:
+                builtInSubpackages = Set.of("engine", "assets");
+                codeSubpackages = "        { \"name\": \"engine\", \"root\": \"subpackages/engine/\" },\n";
+                break;
+            default:
+                builtInSubpackages = Set.of("engine", "game", "assets");
+                codeSubpackages = "        { \"name\": \"engine\", \"root\": \"subpackages/engine/\" },\n"
+                    + "        { \"name\": \"game\", \"root\": \"subpackages/game/\" },\n";
+                break;
+        }
         JsonValue packages = new JsonValue(JsonValue.ValueType.array);
         for (String name : parallelPreloadSubpackages) {
             if (!builtInSubpackages.contains(name) && !deferredAssetPackages.containsKey(name)) {
@@ -293,9 +332,6 @@ public class MiniGameBackend extends TeaBackend {
         String parallelPreload = parallelPreloadSubpackages.isEmpty() ? "" :
             TemplateUtil.resolve("parallel-preload-subpackages.json",
                 Map.of("packages", packages.toJson(JsonWriter.OutputType.json))).stripTrailing();
-        String codeSubpackages = bundleCodeInMainPackage ? "" :
-            "        { \"name\": \"engine\", \"root\": \"subpackages/engine/\" },\n"
-            + "        { \"name\": \"game\", \"root\": \"subpackages/game/\" },\n";
         return TemplateUtil.resolve("game.json",
             Map.of("codeSubpackages", codeSubpackages,
                 "assetPackages", AssetPackages.declarations(deferredAssetPackages),
@@ -323,11 +359,21 @@ public class MiniGameBackend extends TeaBackend {
      * Uses parallel subpackage loading with WebGL splash screen.
      */
     private void generateGameJs(TeaCompilerData data) {
-        String js = bundleCodeInMainPackage
-            ? TemplateUtil.resolve("game-inline.js",
-                Map.of("mainClassArgs", mainClassArgs, "targetFileName", targetFileName))
-            : TemplateUtil.resolve("game.js",
-                Map.of("mainClassArgs", mainClassArgs));
+        String js;
+        switch (mainPackageCodeMode) {
+            case APP_AND_ENGINE:
+                js = TemplateUtil.resolve("game-inline.js",
+                    Map.of("mainClassArgs", mainClassArgs, "targetFileName", targetFileName));
+                break;
+            case APP_ONLY:
+                js = TemplateUtil.resolve("game-app-inline.js",
+                    Map.of("mainClassArgs", mainClassArgs, "targetFileName", targetFileName));
+                break;
+            default:
+                js = TemplateUtil.resolve("game.js",
+                    Map.of("mainClassArgs", mainClassArgs));
+                break;
+        }
         FileHandle gameJs = releasePath.child("game.js");
         gameJs.writeString(js, false);
     }
@@ -360,13 +406,15 @@ public class MiniGameBackend extends TeaBackend {
      */
     private void generateSubpackageEntryFiles() {
         String assetsEntry = TemplateUtil.resolve("subpackage-assets.js");
-        if (!bundleCodeInMainPackage) {
+        if (!isEngineInMainPackage()) {
             String engineEntry = TemplateUtil.resolve("subpackage-engine.js");
+            releasePath.child("subpackages/engine").mkdirs();
+            releasePath.child("subpackages/engine/game.js").writeString(engineEntry, false);
+        }
+        if (!isAppInMainPackage()) {
             String gameEntry = TemplateUtil.resolve("subpackage-game.js",
                 Map.of("targetFileName", targetFileName));
-            releasePath.child("subpackages/engine").mkdirs();
             releasePath.child("subpackages/game").mkdirs();
-            releasePath.child("subpackages/engine/game.js").writeString(engineEntry, false);
             releasePath.child("subpackages/game/game.js").writeString(gameEntry, false);
         }
         releasePath.child("assets/game.js").writeString(assetsEntry, false);
@@ -444,7 +492,7 @@ public class MiniGameBackend extends TeaBackend {
         FileHandle engineFolder = releasePath.child(engineFolderPath());
         engineFolder.mkdirs();
         AssetsCopy.copyResources(classLoader, scripts, scriptFilter, engineFolder);
-        if (bundleCodeInMainPackage) {
+        if (isEngineInMainPackage()) {
             rewriteFreetypeWasmPath(engineFolder.child("freetype-loader.js"));
         }
 

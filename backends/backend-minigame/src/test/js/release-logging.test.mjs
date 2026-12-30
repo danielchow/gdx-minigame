@@ -23,4 +23,9 @@ test('generated scripts log only errors and warnings', () => {
         assert(!script.includes('[PERF]'), `${file} logs [PERF] lines`);
         assert.doesNotMatch(script, /console\.(log|info|debug)\b/, `${file} logs progress`);
     }
+    for (const tpl of ['game.js', 'game-inline.js', 'game-app-inline.js']) {
+        const script = readFileSync(new URL(`../../main/resources/templates/minigame/${tpl}`, import.meta.url), 'utf8');
+        assert(!script.includes('[PERF]'), `${tpl} logs [PERF] lines`);
+        assert.doesNotMatch(script, /console\.(log|info|debug)\b/, `${tpl} logs progress`);
+    }
 });
